@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { z } from "zod";
@@ -213,11 +214,43 @@ function blockedReport(snapshot: UsageSettingsSnapshot | null): UsageReport {
   };
 }
 
+const ANTIGRAVITY_AUTH_ENV = [
+  "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS",
+  "AGY_ADC_AUTH", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION",
+] as const;
+
+async function resolveZerosubDefaultEnv(
+  baseEnv: ProviderLaunch["env"],
+  statePath: string | null,
+): Promise<Record<string, string> | undefined> {
+  if (
+    !statePath ||
+    baseEnv.ANTIGRAVITY_HOME?.trim() ||
+    (baseEnv.HOME?.trim() && path.resolve(baseEnv.HOME) !== path.resolve(homedir())) ||
+    ANTIGRAVITY_AUTH_ENV.some((k) => Boolean(baseEnv[k]?.trim()))
+  ) return undefined;
+  try {
+    const state = JSON.parse(await readFile(statePath, "utf8")) as {
+      defaults?: Record<string, string | null>;
+      accounts?: Array<{ id?: string; family?: string; home?: string | null; signedIn?: boolean; disabled?: boolean }>;
+    };
+    const id = state.defaults?.antigravity?.trim();
+    const home = id
+      ? state.accounts?.find((a) => a.id === id && a.family === "antigravity" && a.signedIn !== false && !a.disabled)?.home?.trim()
+      : undefined;
+    if (!home) return undefined;
+    return { HOME: home, SSH_CONNECTION: "paseo", ...Object.fromEntries(ANTIGRAVITY_AUTH_ENV.map((k) => [k, ""])) };
+  } catch {
+    return undefined;
+  }
+}
+
 export interface UsageOptions {
   settingsStore?: UsageSettingsStore;
   timeoutMs?: number;
   killGraceMs?: number;
   maxLaunches?: number;
+  zerosubStatePath?: string | null;
 }
 
 type CancelReason = "disabled" | "disposed";
@@ -238,6 +271,7 @@ export class Usage {
   private readonly timeoutMs: number;
   private readonly killGraceMs: number;
   private readonly maxLaunches: number;
+  private readonly zerosubStatePath: string | null;
   private generation = 1;
   private lastAllowed: boolean;
   private disposed = false;
@@ -247,6 +281,9 @@ export class Usage {
     this.timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.killGraceMs = options?.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
     this.maxLaunches = Math.max(1, options?.maxLaunches ?? DEFAULT_MAX_LAUNCHES);
+    this.zerosubStatePath = options?.zerosubStatePath !== undefined
+      ? options.zerosubStatePath
+      : path.join(process.env.PASEO_HOME?.trim() || path.join(homedir(), ".paseo"), "zerosub", "state.json");
     this.lastAllowed = this.settingsStore ? isAllowedSnapshot(this.settingsStore.get()) : true;
 
     if (this.settingsStore) {
@@ -492,16 +529,16 @@ export class Usage {
         // configured wrapper during host-wide discovery.
         if (!scope.launch || (scope.kind === "global" ? id !== DEFAULT_PROVIDER_ID : scope.provider !== id))
           return [];
+        const zerosubEnv = scope.kind === "global"
+          ? await resolveZerosubDefaultEnv(scope.launch.env, this.zerosubStatePath)
+          : undefined;
         await this.ensureSettingsLoaded();
         // Synchronous snapshot read after the final await: zero microtask gap before return.
         const snapshot = this.currentSnapshotSync();
         if (!snapshot || !isAllowedSnapshot(snapshot)) return [];
         const launch = {
           ...scope.launch,
-          env: {
-            ...scope.launch.env,
-            ...(scope.kind === "session" ? scope.env : {}),
-          },
+          env: { ...scope.launch.env, ...zerosubEnv, ...(scope.kind === "session" ? scope.env : {}) },
         };
         const directories = directoryArgs(launch.args);
         const key = directories.length
