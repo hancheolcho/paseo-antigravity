@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { z } from "zod";
@@ -213,11 +214,86 @@ function blockedReport(snapshot: UsageSettingsSnapshot | null): UsageReport {
   };
 }
 
+const ANTIGRAVITY_AUTH_ENV = [
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "GOOGLE_APPLICATION_CREDENTIALS",
+  "AGY_ADC_AUTH",
+  "GOOGLE_CLOUD_PROJECT",
+  "GOOGLE_CLOUD_LOCATION",
+] as const;
+
+const zerosubStateSchema = z.object({
+  defaults: z.record(z.string(), z.string().nullable()).optional(),
+  accounts: z
+    .array(
+      z.object({
+        id: z.string(),
+        family: z.string().optional(),
+        home: z.string().nullable().optional(),
+        signedIn: z.boolean().optional(),
+        disabled: z.boolean().optional(),
+      }),
+    )
+    .optional(),
+});
+
+function defaultZerosubStatePath(): string {
+  const paseoHome = process.env.PASEO_HOME?.trim() || path.join(homedir(), ".paseo");
+  return path.join(paseoHome, "zerosub", "state.json");
+}
+
+async function resolveZerosubDefaultEnv(
+  baseEnv: ProviderLaunch["env"],
+  statePath: string | null,
+): Promise<Record<string, string> | undefined> {
+  if (!statePath) return undefined;
+  if (baseEnv.ANTIGRAVITY_HOME?.trim()) return undefined;
+  if (baseEnv.HOME?.trim() && path.resolve(baseEnv.HOME) !== path.resolve(homedir())) {
+    return undefined;
+  }
+  if (ANTIGRAVITY_AUTH_ENV.some((key) => Boolean(baseEnv[key]?.trim()))) return undefined;
+  let raw: string;
+  try {
+    raw = await readFile(statePath, "utf8");
+  } catch {
+    return undefined;
+  }
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+  const parsed = zerosubStateSchema.safeParse(parsedJson);
+  if (!parsed.success) return undefined;
+  const defaultId = parsed.data.defaults?.antigravity?.trim();
+  if (!defaultId) return undefined;
+  const account = parsed.data.accounts?.find(
+    (entry) =>
+      entry.id === defaultId &&
+      entry.family === "antigravity" &&
+      entry.signedIn !== false &&
+      entry.disabled !== true,
+  );
+  const managedHome = account?.home?.trim();
+  if (!managedHome) return undefined;
+  const envPatch: Record<string, string> = {
+    HOME: managedHome,
+    SSH_CONNECTION: "paseo",
+  };
+  for (const key of ANTIGRAVITY_AUTH_ENV) {
+    envPatch[key] = "";
+  }
+  return envPatch;
+}
+
 export interface UsageOptions {
   settingsStore?: UsageSettingsStore;
   timeoutMs?: number;
   killGraceMs?: number;
   maxLaunches?: number;
+  zerosubStatePath?: string | null;
 }
 
 type CancelReason = "disabled" | "disposed";
@@ -238,6 +314,7 @@ export class Usage {
   private readonly timeoutMs: number;
   private readonly killGraceMs: number;
   private readonly maxLaunches: number;
+  private readonly zerosubStatePath: string | null;
   private generation = 1;
   private lastAllowed: boolean;
   private disposed = false;
@@ -247,6 +324,10 @@ export class Usage {
     this.timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.killGraceMs = options?.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
     this.maxLaunches = Math.max(1, options?.maxLaunches ?? DEFAULT_MAX_LAUNCHES);
+    this.zerosubStatePath =
+      options?.zerosubStatePath === undefined
+        ? defaultZerosubStatePath()
+        : options.zerosubStatePath;
     this.lastAllowed = this.settingsStore ? isAllowedSnapshot(this.settingsStore.get()) : true;
 
     if (this.settingsStore) {
@@ -492,6 +573,10 @@ export class Usage {
         // configured wrapper during host-wide discovery.
         if (!scope.launch || (scope.kind === "global" ? id !== DEFAULT_PROVIDER_ID : scope.provider !== id))
           return [];
+        const zerosubEnv =
+          scope.kind === "global"
+            ? await resolveZerosubDefaultEnv(scope.launch.env, this.zerosubStatePath)
+            : undefined;
         await this.ensureSettingsLoaded();
         // Synchronous snapshot read after the final await: zero microtask gap before return.
         const snapshot = this.currentSnapshotSync();
@@ -500,6 +585,7 @@ export class Usage {
           ...scope.launch,
           env: {
             ...scope.launch.env,
+            ...(zerosubEnv ?? {}),
             ...(scope.kind === "session" ? scope.env : {}),
           },
         };

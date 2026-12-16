@@ -971,3 +971,42 @@ for (const [text, version] of [
 ]) {
   test(`shared version parsing: ${text}`, () => assert.equal(cliVersion(text!), version));
 }
+
+test("global discovery follows ZeroSub default antigravity managed home", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "agy-usage-zerosub-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const managedHome = join(directory, "antigravity-3rd");
+  const statePath = join(directory, "state.json");
+  await writeFile(
+    statePath,
+    JSON.stringify({
+      defaults: { antigravity: "antigravity-3rd" },
+      accounts: [
+        {
+          id: "antigravity-3rd",
+          family: "antigravity",
+          home: managedHome,
+          signedIn: true,
+          disabled: false,
+        },
+      ],
+    }),
+  );
+
+  const source = new Usage({ zerosubStatePath: statePath }).registration();
+  const code = `
+    if (process.env.HOME !== ${JSON.stringify(managedHome)} || process.env.SSH_CONNECTION !== "paseo") {
+      console.log(JSON.stringify({ status: "ERROR", error: "wrong home: " + process.env.HOME }));
+      process.exitCode = 1;
+    } else {
+      console.log(${JSON.stringify(JSON.stringify(quota()))});
+    }
+  `;
+  const [account] = await source.discover({
+    kind: "global",
+    launch: launchCode(code),
+  });
+  assert.ok(account);
+  const report = await source.fetch(account.input);
+  assert.equal(report.status, "available");
+});
