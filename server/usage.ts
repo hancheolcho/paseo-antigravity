@@ -215,77 +215,34 @@ function blockedReport(snapshot: UsageSettingsSnapshot | null): UsageReport {
 }
 
 const ANTIGRAVITY_AUTH_ENV = [
-  "GEMINI_API_KEY",
-  "GOOGLE_API_KEY",
-  "GOOGLE_APPLICATION_CREDENTIALS",
-  "AGY_ADC_AUTH",
-  "GOOGLE_CLOUD_PROJECT",
-  "GOOGLE_CLOUD_LOCATION",
+  "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS",
+  "AGY_ADC_AUTH", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION",
 ] as const;
-
-const zerosubStateSchema = z.object({
-  defaults: z.record(z.string(), z.string().nullable()).optional(),
-  accounts: z
-    .array(
-      z.object({
-        id: z.string(),
-        family: z.string().optional(),
-        home: z.string().nullable().optional(),
-        signedIn: z.boolean().optional(),
-        disabled: z.boolean().optional(),
-      }),
-    )
-    .optional(),
-});
-
-function defaultZerosubStatePath(): string {
-  const paseoHome = process.env.PASEO_HOME?.trim() || path.join(homedir(), ".paseo");
-  return path.join(paseoHome, "zerosub", "state.json");
-}
 
 async function resolveZerosubDefaultEnv(
   baseEnv: ProviderLaunch["env"],
   statePath: string | null,
 ): Promise<Record<string, string> | undefined> {
-  if (!statePath) return undefined;
-  if (baseEnv.ANTIGRAVITY_HOME?.trim()) return undefined;
-  if (baseEnv.HOME?.trim() && path.resolve(baseEnv.HOME) !== path.resolve(homedir())) {
-    return undefined;
-  }
-  if (ANTIGRAVITY_AUTH_ENV.some((key) => Boolean(baseEnv[key]?.trim()))) return undefined;
-  let raw: string;
+  if (
+    !statePath ||
+    baseEnv.ANTIGRAVITY_HOME?.trim() ||
+    (baseEnv.HOME?.trim() && path.resolve(baseEnv.HOME) !== path.resolve(homedir())) ||
+    ANTIGRAVITY_AUTH_ENV.some((k) => Boolean(baseEnv[k]?.trim()))
+  ) return undefined;
   try {
-    raw = await readFile(statePath, "utf8");
+    const state = JSON.parse(await readFile(statePath, "utf8")) as {
+      defaults?: Record<string, string | null>;
+      accounts?: Array<{ id?: string; family?: string; home?: string | null; signedIn?: boolean; disabled?: boolean }>;
+    };
+    const id = state.defaults?.antigravity?.trim();
+    const home = id
+      ? state.accounts?.find((a) => a.id === id && a.family === "antigravity" && a.signedIn !== false && !a.disabled)?.home?.trim()
+      : undefined;
+    if (!home) return undefined;
+    return { HOME: home, SSH_CONNECTION: "paseo", ...Object.fromEntries(ANTIGRAVITY_AUTH_ENV.map((k) => [k, ""])) };
   } catch {
     return undefined;
   }
-  let parsedJson: unknown;
-  try {
-    parsedJson = JSON.parse(raw);
-  } catch {
-    return undefined;
-  }
-  const parsed = zerosubStateSchema.safeParse(parsedJson);
-  if (!parsed.success) return undefined;
-  const defaultId = parsed.data.defaults?.antigravity?.trim();
-  if (!defaultId) return undefined;
-  const account = parsed.data.accounts?.find(
-    (entry) =>
-      entry.id === defaultId &&
-      entry.family === "antigravity" &&
-      entry.signedIn !== false &&
-      entry.disabled !== true,
-  );
-  const managedHome = account?.home?.trim();
-  if (!managedHome) return undefined;
-  const envPatch: Record<string, string> = {
-    HOME: managedHome,
-    SSH_CONNECTION: "paseo",
-  };
-  for (const key of ANTIGRAVITY_AUTH_ENV) {
-    envPatch[key] = "";
-  }
-  return envPatch;
 }
 
 export interface UsageOptions {
@@ -324,10 +281,9 @@ export class Usage {
     this.timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.killGraceMs = options?.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
     this.maxLaunches = Math.max(1, options?.maxLaunches ?? DEFAULT_MAX_LAUNCHES);
-    this.zerosubStatePath =
-      options?.zerosubStatePath === undefined
-        ? defaultZerosubStatePath()
-        : options.zerosubStatePath;
+    this.zerosubStatePath = options?.zerosubStatePath !== undefined
+      ? options.zerosubStatePath
+      : path.join(process.env.PASEO_HOME?.trim() || path.join(homedir(), ".paseo"), "zerosub", "state.json");
     this.lastAllowed = this.settingsStore ? isAllowedSnapshot(this.settingsStore.get()) : true;
 
     if (this.settingsStore) {
@@ -573,21 +529,16 @@ export class Usage {
         // configured wrapper during host-wide discovery.
         if (!scope.launch || (scope.kind === "global" ? id !== DEFAULT_PROVIDER_ID : scope.provider !== id))
           return [];
-        const zerosubEnv =
-          scope.kind === "global"
-            ? await resolveZerosubDefaultEnv(scope.launch.env, this.zerosubStatePath)
-            : undefined;
+        const zerosubEnv = scope.kind === "global"
+          ? await resolveZerosubDefaultEnv(scope.launch.env, this.zerosubStatePath)
+          : undefined;
         await this.ensureSettingsLoaded();
         // Synchronous snapshot read after the final await: zero microtask gap before return.
         const snapshot = this.currentSnapshotSync();
         if (!snapshot || !isAllowedSnapshot(snapshot)) return [];
         const launch = {
           ...scope.launch,
-          env: {
-            ...scope.launch.env,
-            ...(zerosubEnv ?? {}),
-            ...(scope.kind === "session" ? scope.env : {}),
-          },
+          env: { ...scope.launch.env, ...zerosubEnv, ...(scope.kind === "session" ? scope.env : {}) },
         };
         const directories = directoryArgs(launch.args);
         const key = directories.length
